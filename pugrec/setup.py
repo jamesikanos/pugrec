@@ -1,8 +1,10 @@
 """`pugrec setup`: make a checkout ready to use. Idempotent, stdlib only (runs on the
 system Python, before any venv exists) - the PugPal dotfiles' install.sh calls it.
 
-  1. .venv from requirements.txt - built or updated only when requirements.txt or the
-     Python version changed (hash marker inside .venv)
+  1. .venv from requirements.txt on the Python in .python-version, made by uv - built or
+     updated only when requirements.txt or that version changed (hash marker inside .venv).
+     uv brings its own Python, so an OS image moving /usr/bin/python3 on (Fedora 45: 3.14 ->
+     3.15, before onnxruntime had 3.15 wheels) does not break the venv.
   2. the whisper model in ~/.cache/pugrec, pinned SHA-256 (skip with --no-model):
      downloaded to .part, verified, renamed; skipped if present and valid
 Exit 0 when done; non-zero with one line "setup: <reason>" otherwise.
@@ -10,6 +12,7 @@ Exit 0 when done; non-zero with one line "setup: <reason>" otherwise.
 
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -20,6 +23,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENV = os.path.join(REPO, ".venv")
 REQS = os.path.join(REPO, "requirements.txt")
 MARKER = os.path.join(VENV, ".pugrec-requirements.sha256")
+PYVER = os.path.join(REPO, ".python-version")
 
 
 class SetupError(Exception):
@@ -30,10 +34,23 @@ def _say(msg):
     print(f"setup: {msg}", file=sys.stderr)
 
 
+def python_version():
+    with open(PYVER) as f:
+        return f.read().strip()
+
+
+def _uv():
+    uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    if not os.access(uv, os.X_OK):
+        raise SetupError("uv not found: it builds .venv on the Python in .python-version "
+                         "(install: pip install uv, or see https://docs.astral.sh/uv/)")
+    return uv
+
+
 def wanted_marker():
     with open(REQS, "rb") as f:
         reqs = hashlib.sha256(f.read()).hexdigest()
-    return f"{reqs} python{sys.version_info.major}.{sys.version_info.minor}"
+    return f"{reqs} python{python_version()}"
 
 
 def venv():
@@ -46,18 +63,23 @@ def venv():
     if have == want and os.access(py, os.X_OK):
         _say(".venv up to date")
         return
-    rebuild = not os.access(py, os.X_OK) or (have and have.split()[-1] != want.split()[-1])
-    if rebuild:  # missing, or made by another Python version: start clean
-        _say("creating .venv")
-        r = subprocess.run([sys.executable, "-m", "venv", "--clear", VENV], capture_output=True, text=True)
+    uv = _uv()
+    # Rebuild when missing, made by another Python version, or by the pre-uv setup (no marker
+    # or one for the system Python): start clean.
+    rebuild = not os.access(py, os.X_OK) or not have or have.split()[-1] != want.split()[-1]
+    if rebuild:
+        _say(f"creating .venv (Python {python_version()}, via uv)")
+        r = subprocess.run([uv, "venv", "--quiet", "--clear", "--managed-python", "--python", python_version(), VENV],
+                           capture_output=True, text=True)
         if r.returncode:
-            raise SetupError(f"python -m venv failed: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+            last = (r.stderr or r.stdout).strip().splitlines()
+            raise SetupError(f"uv venv failed: {last[-1] if last else 'exit ' + str(r.returncode)}")
     _say("installing requirements.txt into .venv")
-    r = subprocess.run([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", REQS],
+    r = subprocess.run([uv, "pip", "install", "--quiet", "--python", py, "-r", REQS],
                        capture_output=True, text=True)
     if r.returncode:
         last = (r.stderr or r.stdout).strip().splitlines()
-        raise SetupError(f"pip install failed: {last[-1] if last else 'exit ' + str(r.returncode)}")
+        raise SetupError(f"uv pip install failed: {last[-1] if last else 'exit ' + str(r.returncode)}")
     with open(MARKER, "w") as f:
         f.write(want + "\n")
 
